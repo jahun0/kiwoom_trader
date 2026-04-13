@@ -1,0 +1,7 @@
+.DS_Store
+.env.local.sh
+.venv/
+__pycache__/
+*.pyc
+dashboard.db
+.pytest_cache/

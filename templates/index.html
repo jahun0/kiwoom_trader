@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>키움 매매 대시보드</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="toolbar-shell">
+        <form id="symbol-form" method="get" action="{{ url_for('index') }}" class="topbar">
+          <div class="search-stack">
+            <input id="query-input" name="query" value="{{ request.args.get('query', selected_name or selected_symbol) }}" placeholder="종목명 또는 종목코드 입력">
+            <div id="search-results" class="search-results"></div>
+          </div>
+          <div class="timeframe-row compact">
+            {% for key, item in timeframes.items() %}
+              <label class="tf-chip">
+                <input type="radio" name="timeframe" value="{{ key }}" {{ 'checked' if selected_timeframe == key else '' }}>
+                <span>{{ item['label'] }}</span>
+              </label>
+            {% endfor %}
+          </div>
+          <div class="lookup-inline">
+            <strong>{{ selected_symbol }}</strong>
+            <span>{{ selected_name or chart_bundle.stock_name or '-' }}</span>
+            <span class="mode-badge {{ chart_bundle.market_mode }}">
+              {{ '실시간' if chart_bundle.market_mode == 'live' else '샘플데이터' }}
+            </span>
+          </div>
+          <button type="submit">조회</button>
+        </form>
+        {% if chart_bundle.warning %}
+          <p class="warning">{{ chart_bundle.warning }}</p>
+        {% endif %}
+      </header>
+
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+          <section class="flash-stack">
+            {% for category, message in messages %}
+              <div class="flash {{ category }}">{{ message }}</div>
+            {% endfor %}
+          </section>
+        {% endif %}
+      {% endwith %}
+
+      <section class="summary-strip">
+        <div class="summary-bar">
+          <div class="summary-item">
+            <span>현재가</span>
+            <strong>{{ format_money(chart_bundle.summary.close) }}</strong>
+          </div>
+          <div class="summary-item">
+            <span>등락률</span>
+            <strong>{{ format_pct(chart_bundle.summary.percent_change) }}</strong>
+          </div>
+          <div class="summary-item">
+            <span>저항선</span>
+            <strong>{{ format_money(chart_bundle.summary.resistance) }}</strong>
+          </div>
+          <div class="summary-item">
+            <span>R/R</span>
+            <strong>{{ format_ratio(chart_bundle.summary.rr_ratio) }}</strong>
+          </div>
+          <div class="summary-item">
+            <span>RSI(14)</span>
+            <strong>{{ format_ratio(chart_bundle.summary.rsi) }} <em class="signal {{ 'plus' if chart_bundle.summary.rsi_signal == '+' else 'minus' }}">{{ chart_bundle.summary.rsi_signal }}</em></strong>
+            <small>{{ chart_bundle.summary.rsi_text }}</small>
+          </div>
+          <div class="summary-item">
+            <span>MACD</span>
+            <strong>{{ format_ratio(chart_bundle.summary.macd) }} <em class="signal {{ 'plus' if chart_bundle.summary.macd_direction == '+' else 'minus' }}">{{ chart_bundle.summary.macd_direction }}</em></strong>
+            <small>{{ chart_bundle.summary.macd_text }}</small>
+          </div>
+          <div class="summary-item">
+            <span>Stoch %K</span>
+            <strong>{{ format_ratio(chart_bundle.summary.stoch_k) }} <em class="signal {{ 'plus' if chart_bundle.summary.stoch_signal == '+' else 'minus' }}">{{ chart_bundle.summary.stoch_signal }}</em></strong>
+            <small>{{ chart_bundle.summary.stoch_text }}</small>
+          </div>
+        </div>
+      </section>
+
+      <section class="monitor-grid">
+        <article class="card mini-card">
+          <div class="card-heading compact">
+            <div>
+              <h2>실시간 체결/호가</h2>
+              <p id="stream-status-text">연결 준비 중</p>
+            </div>
+          </div>
+          <div class="mini-stats">
+            <div><span>현재가</span><strong id="live-last-price">-</strong></div>
+            <div><span>매도1</span><strong id="live-ask-price">-</strong></div>
+            <div><span>매수1</span><strong id="live-bid-price">-</strong></div>
+            <div><span>체결시각</span><strong id="live-trade-time">-</strong></div>
+          </div>
+        </article>
+        <article class="card mini-card">
+          <div class="card-heading compact">
+            <div>
+              <h2>계좌/주문 동기화</h2>
+              <p id="account-status-text">동기화 준비 중</p>
+            </div>
+            <button type="button" class="ghost" id="sync-account-btn">지금 동기화</button>
+          </div>
+          <div class="mini-stats">
+            <div><span>계좌번호</span><strong id="acct-no">-</strong></div>
+            <div><span>예수금</span><strong id="acct-cash">-</strong></div>
+            <div><span>추정자산</span><strong id="acct-assets">-</strong></div>
+            <div><span>미체결</span><strong id="acct-pending">-</strong></div>
+          </div>
+        </article>
+        <article class="card mini-card">
+          <div class="card-heading compact">
+            <div>
+              <h2>Hermes 알림</h2>
+              <p>실시간 가격이 진입/손절/익절 조건에 닿으면 Hermes를 호출합니다.</p>
+            </div>
+          </div>
+          <div id="alert-feed" class="alert-feed">아직 발생한 알림이 없습니다.</div>
+        </article>
+      </section>
+
+      <section class="card chart-card">
+        <div class="card-heading compact">
+          <div class="overlay-legend">
+            <span class="legend-chip red">저항선</span>
+            <span class="legend-chip blue">추세선</span>
+            <span class="legend-chip amber">채널</span>
+            <span class="legend-chip teal">피보나치</span>
+            <span class="legend-chip gray">매물대</span>
+          </div>
+        </div>
+        <div class="chart-toolbar">
+          <button type="button" class="ghost tool-btn" data-draw-mode="pan">이동</button>
+          <button type="button" class="ghost tool-btn" data-draw-mode="drawline">추세선</button>
+          <button type="button" class="ghost tool-btn" data-draw-mode="drawrect">채널</button>
+          <button type="button" class="ghost tool-btn" id="fib-tool">피보나치</button>
+          <button type="button" class="ghost tool-btn" id="save-overlays">고정저장</button>
+          <button type="button" class="ghost tool-btn danger" id="clear-overlays">초기화</button>
+        </div>
+        <div id="chart"></div>
+      </section>
+
+      <section class="card month-card">
+        <div class="card-heading compact">
+          <div>
+            <h2>이번달 원화계좌 성과</h2>
+            <p id="month-status-text">월초 기준값 동기화 중</p>
+          </div>
+        </div>
+        <div class="mini-stats month-stats">
+          <div><span>이번달 최초 자산</span><strong id="month-base-assets">-</strong></div>
+          <div><span>현재 추정자산</span><strong id="month-current-assets">-</strong></div>
+          <div><span>수익금</span><strong id="month-profit">-</strong></div>
+          <div><span>수익률</span><strong id="month-return-pct">-</strong></div>
+        </div>
+      </section>
+
+      <section class="card table-card">
+        <div class="card-heading">
+          <div>
+            <h2>매수 후보 / 보유 계획표</h2>
+            <p>분류, 진입가, 손절가, 익절가, 날짜, 결과, 주문 상태를 한 줄씩 관리합니다.</p>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>종목코드</th>
+                <th>종목명</th>
+                <th>분류</th>
+                <th>수량</th>
+                <th>진입가</th>
+                <th>손절가</th>
+                <th>익절가</th>
+                <th>기록일</th>
+                <th>결과</th>
+                <th>주문번호</th>
+                <th>작업</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for trade in trades %}
+                <tr class="{{ 'active-row' if trade['symbol'] == selected_symbol else '' }}">
+                  <td><a class="symbol-link" href="{{ url_for('index', symbol=trade['symbol'], timeframe=selected_timeframe) }}">{{ trade['symbol'] }}</a></td>
+                  <td>{{ trade['stock_name'] or '-' }}</td>
+                  <td><span class="tag">{{ trade['classification'] or '-' }}</span></td>
+                  <td>{{ trade['quantity'] }}</td>
+                  <td>{{ format_money(trade['entry_price']) }}</td>
+                  <td>{{ format_money(trade['stop_loss_price']) }}</td>
+                  <td>{{ format_money(trade['take_profit_price']) }}</td>
+                  <td>{{ trade['date_set'] }}</td>
+                  <td>
+                    {% if trade['result_status'] %}
+                      {{ '수익' if trade['result_status'] == 'profit' else '손실' }}{% if trade['result_pct'] is not none %} ({{ format_pct(trade['result_pct']) }}){% endif %}
+                    {% else %}
+                      -
+                    {% endif %}
+                  </td>
+                  <td>
+                    매수 {{ trade['buy_order_no'] or '-' }}<br>
+                    손절 {{ trade['stop_order_no'] or '-' }}<br>
+                    익절 {{ trade['take_order_no'] or '-' }}
+                  </td>
+                  <td class="action-cell">
+                    <div class="action-row">
+                      <form method="post" action="{{ url_for('place_trade_order', trade_id=trade['id'], action='buy') }}">
+                        <input type="hidden" name="timeframe" value="{{ selected_timeframe }}">
+                        <button class="ghost" type="submit">매수주문</button>
+                      </form>
+                      <form method="post" action="{{ url_for('place_trade_order', trade_id=trade['id'], action='take') }}">
+                        <input type="hidden" name="timeframe" value="{{ selected_timeframe }}">
+                        <button class="ghost" type="submit">익절주문</button>
+                      </form>
+                      <form method="post" action="{{ url_for('place_trade_order', trade_id=trade['id'], action='stop') }}">
+                        <input type="hidden" name="timeframe" value="{{ selected_timeframe }}">
+                        <button class="ghost danger" type="submit">손절주문</button>
+                      </form>
+                    </div>
+                    <div class="action-row">
+                      <a class="ghost" href="#trade-form" data-load-trade='{{ trade | tojson }}'>수정</a>
+                      <form method="post" action="{{ url_for('remove_trade', trade_id=trade['id']) }}">
+                        <button class="ghost danger" type="submit">삭제</button>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card form-card" id="trade-form">
+        <div class="card-heading">
+          <div>
+            <h2>행 추가 / 수정</h2>
+            <p>진입, 손절, 익절, 분류, 잔여비율만 입력하면 됩니다.</p>
+          </div>
+        </div>
+
+        <form class="trade-form" method="post" action="{{ url_for('save_trade') }}">
+          <input type="hidden" name="trade_id" id="trade_id">
+          <input type="hidden" name="timeframe" value="{{ selected_timeframe }}">
+          <label>종목코드<input name="symbol" id="symbol" required value="{{ selected_trade['symbol'] if selected_trade else selected_symbol }}"></label>
+          <label>종목명<input name="stock_name" id="stock_name" value="{{ selected_trade['stock_name'] if selected_trade else selected_name }}"></label>
+          <label>분류
+            <select name="classification" id="classification">
+              {% set current_class = selected_trade['classification'] if selected_trade else 'A급' %}
+              {% for classification in classification_options %}
+                <option value="{{ classification }}" {{ 'selected' if current_class == classification else '' }}>{{ classification }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>수량<input name="quantity" id="quantity" type="number" min="1" value="{{ selected_trade['quantity'] if selected_trade else 10 }}"></label>
+          <label>진입가<input name="entry_price" id="entry_price" type="number" step="0.01" required value="{{ selected_trade['entry_price'] if selected_trade else '' }}"></label>
+          <label>손절가<input name="stop_loss_price" id="stop_loss_price" type="number" step="0.01" required value="{{ selected_trade['stop_loss_price'] if selected_trade else '' }}"></label>
+          <label>익절가<input name="take_profit_price" id="take_profit_price" type="number" step="0.01" required value="{{ selected_trade['take_profit_price'] if selected_trade else '' }}"></label>
+          <label>기록일<input name="date_set" id="date_set" type="date" value="{{ selected_trade['date_set'] if selected_trade else '' }}"></label>
+          <label>거래소
+            <select name="exchange" id="exchange">
+              {% set exchange = selected_trade['exchange'] if selected_trade else 'KRX' %}
+              <option value="KRX" {{ 'selected' if exchange == 'KRX' else '' }}>KRX</option>
+              <option value="NXT" {{ 'selected' if exchange == 'NXT' else '' }}>NXT</option>
+              <option value="SOR" {{ 'selected' if exchange == 'SOR' else '' }}>SOR</option>
+            </select>
+          </label>
+          <label>익절 후 잔여비율
+            <input name="take_profit_leave_ratio" id="take_profit_leave_ratio" type="number" min="0" max="0.95" step="0.01" value="{{ selected_trade['take_profit_leave_ratio'] if selected_trade else '0.10' }}">
+          </label>
+          <div class="form-actions">
+            <button type="submit">저장</button>
+            <button type="button" class="ghost" id="clear-form">초기화</button>
+          </div>
+        </form>
+
+        {% if selected_trade %}
+          <form class="result-form" method="post" action="{{ url_for('set_trade_result', trade_id=selected_trade['id']) }}">
+            <input type="hidden" name="timeframe" value="{{ selected_timeframe }}">
+            <label>결과
+              <select name="result_status">
+                <option value="">선택안함</option>
+                <option value="profit">수익</option>
+                <option value="loss">손실</option>
+              </select>
+            </label>
+            <label>결과 %
+              <input type="number" name="result_pct" step="0.01" placeholder="예: 5.40">
+            </label>
+            <button type="submit">결과 저장</button>
+          </form>
+        {% endif %}
+      </section>
+    </div>
+
+    <script>
+      const chartBundle = {{ chart_bundle | tojson }};
+      const chartKey = `kiwoom-overlays:${chartBundle.symbol}:${chartBundle.timeframe}`;
+      let fibMode = false;
+      let fibAnchor = null;
+
+      function loadManualShapes() {
+        try { return JSON.parse(localStorage.getItem(chartKey) || '[]'); } catch (error) { return []; }
+      }
+      function saveManualShapes(shapes) { localStorage.setItem(chartKey, JSON.stringify(shapes || [])); }
+      function formatNumber(value) {
+        if (value === null || value === undefined || value === '' || Number.isNaN(Number(value))) return '-';
+        return Number(value).toLocaleString('ko-KR');
+      }
+      function buildGuideLineTrace(x, y, name, color, axisX, axisY) {
+        return { type: 'scatter', mode: 'lines', x, y, name, line: { color, width: 1, dash: 'dot' }, xaxis: axisX, yaxis: axisY, hoverinfo: 'skip' };
+      }
+      function buildFibShapes(pointA, pointB) {
+        const x0 = pointA.x;
+        const x1 = pointB.x;
+        const high = Math.max(pointA.y, pointB.y);
+        const low = Math.min(pointA.y, pointB.y);
+        const diff = high - low;
+        const ratios = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
+        return ratios.map((ratio) => ({
+          type: 'line', xref: 'x', yref: 'y', x0, x1, y0: high - diff * ratio, y1: high - diff * ratio,
+          line: { color: '#14b8a6', width: ratio === 0 || ratio === 1 ? 1.5 : 1, dash: 'dot' }
+        }));
+      }
+
+      function renderChart(bundle) {
+        const candles = bundle.candles;
+        if (!candles.length) {
+          Plotly.newPlot('chart', [], {
+            paper_bgcolor: '#f8fafc',
+            plot_bgcolor: '#f8fafc',
+            annotations: [{
+              text: bundle.warning || '차트 데이터를 불러오지 못했습니다.',
+              showarrow: false,
+              font: { size: 16, color: '#475569' }
+            }],
+            xaxis: { visible: false },
+            yaxis: { visible: false },
+            height: 420
+          }, { responsive: true, displaylogo: false });
+          return;
+        }
+        const dates = candles.map((row) => row.date);
+        const resistance = bundle.summary.resistance;
+        const resistanceLine = dates.map(() => resistance);
+        const rsi = bundle.indicator_series.rsi;
+        const macd = bundle.indicator_series.macd;
+        const signal = bundle.indicator_series.signal;
+        const histogram = bundle.indicator_series.histogram;
+        const stochK = bundle.indicator_series.stoch_k;
+        const overlays = bundle.overlays || {};
+        const profile = overlays.volume_profile || [];
+        const trendline = overlays.trendline;
+        const channel = overlays.channel;
+        const fibonacci = overlays.fibonacci;
+        const manualShapes = loadManualShapes();
+
+        const figure = [
+          { type: 'candlestick', x: dates, open: candles.map((row) => row.open), high: candles.map((row) => row.high), low: candles.map((row) => row.low), close: candles.map((row) => row.close), name: '가격', xaxis: 'x', yaxis: 'y', increasing: { line: { color: '#ef4444' }, fillcolor: '#ef4444' }, decreasing: { line: { color: '#2563eb' }, fillcolor: '#2563eb' } },
+          { type: 'scatter', mode: 'lines', x: dates, y: resistanceLine, name: '저항선', line: { color: '#ef4444', width: 1.6, dash: 'dash' }, xaxis: 'x', yaxis: 'y' },
+          { type: 'bar', x: profile.map((row) => row.normalized), y: profile.map((row) => row.price), orientation: 'h', name: '매물대', marker: { color: 'rgba(100,116,139,0.28)' }, xaxis: 'x4', yaxis: 'y4', hovertemplate: '가격대 %{y}<br>비중 %{x}<extra></extra>' },
+          { type: 'scatter', mode: 'lines', x: dates, y: rsi, name: 'RSI', line: { color: '#f59e0b', width: 2 }, xaxis: 'x2', yaxis: 'y2' },
+          buildGuideLineTrace([dates[0], dates[dates.length - 1]], [70, 70], 'RSI 70', '#ef4444', 'x2', 'y2'),
+          buildGuideLineTrace([dates[0], dates[dates.length - 1]], [30, 30], 'RSI 30', '#14b8a6', 'x2', 'y2'),
+          { type: 'scatter', mode: 'lines', x: dates, y: stochK, name: 'Stoch %K', line: { color: '#06b6d4', width: 2 }, xaxis: 'x5', yaxis: 'y5' },
+          buildGuideLineTrace([dates[0], dates[dates.length - 1]], [80, 80], 'Stoch 80', '#ef4444', 'x5', 'y5'),
+          buildGuideLineTrace([dates[0], dates[dates.length - 1]], [20, 20], 'Stoch 20', '#14b8a6', 'x5', 'y5'),
+          { type: 'bar', x: dates, y: histogram, name: 'MACD 히스토그램', marker: { color: histogram.map((value) => (value >= 0 ? '#14b8a6' : '#fb7185')) }, xaxis: 'x3', yaxis: 'y3' },
+          { type: 'scatter', mode: 'lines', x: dates, y: macd, name: 'MACD', line: { color: '#0f172a', width: 2 }, xaxis: 'x3', yaxis: 'y3' },
+          { type: 'scatter', mode: 'lines', x: dates, y: signal, name: '시그널', line: { color: '#8b5cf6', width: 2 }, xaxis: 'x3', yaxis: 'y3' },
+          buildGuideLineTrace([dates[0], dates[dates.length - 1]], [0, 0], 'MACD 0선', '#94a3b8', 'x3', 'y3')
+        ];
+
+        if (trendline) figure.push({ type: 'scatter', mode: 'lines', x: trendline.x, y: trendline.y, name: '추세선', line: { color: '#2563eb', width: 2.2 }, xaxis: 'x', yaxis: 'y' });
+        if (channel) {
+          figure.push({ type: 'scatter', mode: 'lines', x: channel.x, y: channel.upper, name: '상단 채널', line: { color: '#f59e0b', width: 1.5, dash: 'dot' }, xaxis: 'x', yaxis: 'y' });
+          figure.push({ type: 'scatter', mode: 'lines', x: channel.x, y: channel.lower, name: '하단 채널', line: { color: '#f59e0b', width: 1.5, dash: 'dot' }, xaxis: 'x', yaxis: 'y', fill: 'tonexty', fillcolor: 'rgba(245,158,11,0.08)' });
+        }
+        if (fibonacci && fibonacci.levels) {
+          Object.entries(fibonacci.levels).forEach(([ratio, price]) => {
+            figure.push({ type: 'scatter', mode: 'lines', x: [dates[0], dates[dates.length - 1]], y: [price, price], name: `피보 ${ratio}`, line: { color: '#14b8a6', width: 1, dash: 'dot' }, xaxis: 'x', yaxis: 'y' });
+          });
+        }
+
+        const layout = {
+          paper_bgcolor: '#f8fafc',
+          plot_bgcolor: '#f8fafc',
+          margin: { t: 18, r: 18, l: 52, b: 42 },
+          height: 980,
+          showlegend: true,
+          legend: { orientation: 'h', y: 1.08, x: 0, bgcolor: 'rgba(255,255,255,0.72)' },
+          xaxis: { domain: [0, 0.82], anchor: 'y', rangeslider: { visible: false }, showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          yaxis: { domain: [0.5, 1], title: '가격', showgrid: true, gridcolor: 'rgba(148,163,184,0.16)' },
+          xaxis4: { domain: [0.84, 1], anchor: 'y4', showgrid: false, zeroline: false, showticklabels: false },
+          yaxis4: { domain: [0.5, 1], overlaying: 'y', side: 'right', showgrid: false, showticklabels: false },
+          xaxis2: { domain: [0, 1], anchor: 'y2', matches: 'x', showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          yaxis2: { domain: [0.34, 0.47], title: 'RSI', range: [0, 100], showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          xaxis5: { domain: [0, 1], anchor: 'y5', matches: 'x', showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          yaxis5: { domain: [0.18, 0.31], title: 'Stoch %K', range: [0, 100], showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          xaxis3: { domain: [0, 1], anchor: 'y3', matches: 'x', showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          yaxis3: { domain: [0, 0.13], title: 'MACD', showgrid: true, gridcolor: 'rgba(148,163,184,0.12)' },
+          dragmode: 'pan',
+          newshape: { line: { color: '#2563eb', width: 2 } },
+          shapes: manualShapes
+        };
+
+        Plotly.newPlot('chart', figure, layout, { responsive: true, displaylogo: false, editable: true, modeBarButtonsToAdd: ['drawline', 'drawrect', 'eraseshape'] });
+
+        const chartEl = document.getElementById('chart');
+
+        function visibleProfile(rangeStart, rangeEnd) {
+          const filtered = candles.filter((row) => !rangeStart || !rangeEnd || (String(row.date) >= String(rangeStart) && String(row.date) <= String(rangeEnd)));
+          if (!filtered.length) return profile;
+          const lows = filtered.map((row) => row.low);
+          const highs = filtered.map((row) => row.high);
+          const min = Math.min(...lows);
+          const max = Math.max(...highs);
+          if (max <= min) return profile;
+          const bins = 18;
+          const step = (max - min) / bins;
+          const rows = Array.from({ length: bins }, (_, idx) => ({ price: min + step * (idx + 0.5), weight: 0 }));
+          filtered.forEach((row) => {
+            const index = Math.min(Math.max(Math.floor((row.close - min) / step), 0), bins - 1);
+            rows[index].weight += row.volume;
+          });
+          const peak = Math.max(...rows.map((row) => row.weight), 1);
+          return rows.map((row) => ({ price: row.price, normalized: row.weight / peak }));
+        }
+
+        function refreshVisibleProfile(eventData) {
+          const start = eventData?.['xaxis.range[0]'] || chartEl.layout?.xaxis?.range?.[0];
+          const end = eventData?.['xaxis.range[1]'] || chartEl.layout?.xaxis?.range?.[1];
+          const currentProfile = visibleProfile(start, end);
+          Plotly.restyle(chartEl, { x: [currentProfile.map((row) => row.normalized)], y: [currentProfile.map((row) => row.price)] }, [2]);
+        }
+
+        chartEl.on('plotly_relayout', (eventData) => {
+          if (Array.isArray(chartEl.layout?.shapes)) saveManualShapes(chartEl.layout.shapes);
+          if (eventData['xaxis.range[0]'] || eventData['xaxis.autorange']) refreshVisibleProfile(eventData);
+        });
+
+        chartEl.on('plotly_click', (eventData) => {
+          if (!fibMode || !eventData.points?.length) return;
+          const point = eventData.points[0];
+          if (point.yaxis?._id && point.yaxis._id !== 'y') return;
+          if (!fibAnchor) {
+            fibAnchor = { x: point.x, y: point.y };
+            return;
+          }
+          const newShapes = [...(chartEl.layout.shapes || []), ...buildFibShapes(fibAnchor, { x: point.x, y: point.y })];
+          fibAnchor = null;
+          fibMode = false;
+          Plotly.relayout(chartEl, { shapes: newShapes, dragmode: 'pan' });
+          saveManualShapes(newShapes);
+        });
+      }
+
+      function loadTradeIntoForm(trade) {
+        const fields = ['trade_id', 'symbol', 'stock_name', 'classification', 'quantity', 'entry_price', 'stop_loss_price', 'take_profit_price', 'date_set', 'exchange', 'take_profit_leave_ratio'];
+        fields.forEach((field) => {
+          const input = document.getElementById(field);
+          if (input) input.value = trade[field] ?? '';
+        });
+      }
+
+      document.querySelectorAll('[data-load-trade]').forEach((link) => {
+        link.addEventListener('click', (event) => {
+          event.preventDefault();
+          const trade = JSON.parse(link.dataset.loadTrade);
+          loadTradeIntoForm(trade);
+          window.location.hash = 'trade-form';
+        });
+      });
+
+      document.getElementById('clear-form')?.addEventListener('click', () => {
+        document.querySelector('.trade-form').reset();
+        document.getElementById('trade_id').value = '';
+      });
+
+      document.querySelectorAll('.tool-btn[data-draw-mode]').forEach((button) => {
+        button.addEventListener('click', () => {
+          fibMode = false;
+          fibAnchor = null;
+          Plotly.relayout('chart', { dragmode: button.dataset.drawMode });
+        });
+      });
+
+      document.getElementById('fib-tool')?.addEventListener('click', () => {
+        fibMode = true;
+        fibAnchor = null;
+      });
+
+      document.getElementById('save-overlays')?.addEventListener('click', () => {
+        const chartEl = document.getElementById('chart');
+        saveManualShapes(chartEl.layout?.shapes || []);
+      });
+
+      document.getElementById('clear-overlays')?.addEventListener('click', () => {
+        localStorage.removeItem(chartKey);
+        Plotly.relayout('chart', { shapes: [], dragmode: 'pan' });
+      });
+
+      const queryInput = document.getElementById('query-input');
+      const searchResults = document.getElementById('search-results');
+
+      function renderSearchResults(rows) {
+        if (!rows.length) {
+          searchResults.innerHTML = '';
+          searchResults.classList.remove('open');
+          return;
+        }
+        searchResults.innerHTML = rows.map((row) => `<button type="button" class="search-item" data-symbol="${row.symbol}" data-name="${row.name}"><strong>${row.symbol}</strong><span>${row.name}</span></button>`).join('');
+        searchResults.classList.add('open');
+        searchResults.querySelectorAll('.search-item').forEach((button) => {
+          button.addEventListener('click', () => {
+            queryInput.value = button.dataset.name || button.dataset.symbol;
+            searchResults.classList.remove('open');
+            document.getElementById('symbol-form').requestSubmit();
+          });
+        });
+      }
+
+      queryInput?.addEventListener('input', async () => {
+        const value = queryInput.value.trim();
+        if (!value) {
+          renderSearchResults([]);
+          return;
+        }
+        const response = await fetch(`/api/search-stocks?q=${encodeURIComponent(value)}`);
+        const rows = await response.json();
+        renderSearchResults(rows);
+      });
+
+      queryInput?.addEventListener('focus', async () => {
+        const value = queryInput.value.trim();
+        if (!value) return;
+        const response = await fetch(`/api/search-stocks?q=${encodeURIComponent(value)}`);
+        renderSearchResults(await response.json());
+      });
+
+      document.addEventListener('click', (event) => {
+        if (!searchResults.contains(event.target) && event.target !== queryInput) {
+          searchResults.classList.remove('open');
+        }
+      });
+
+      async function refreshAccountSync() {
+        const response = await fetch('/api/account/sync');
+        const data = await response.json();
+        if (!response.ok) {
+          document.getElementById('account-status-text').textContent = data.warning || '계좌 동기화 실패';
+          return;
+        }
+        document.getElementById('account-status-text').textContent = `${data.account_name || ''} ${data.branch_name || ''}`.trim() || '동기화 완료';
+        document.getElementById('acct-no').textContent = data.selected_account || '-';
+        document.getElementById('acct-cash').textContent = formatNumber(data.cash);
+        document.getElementById('acct-assets').textContent = formatNumber(data.estimated_assets);
+        document.getElementById('acct-pending').textContent = String(data.pending_count ?? '-');
+        document.getElementById('month-status-text').textContent = `${data.monthly_month_key || ''} 기준 최초 스냅샷 ${data.monthly_baseline_captured_at || ''}`.trim();
+        document.getElementById('month-base-assets').textContent = formatNumber(data.monthly_base_assets);
+        document.getElementById('month-current-assets').textContent = formatNumber(data.estimated_assets);
+        document.getElementById('month-profit').textContent = formatNumber(data.monthly_profit);
+        document.getElementById('month-return-pct').textContent = data.monthly_return_pct === undefined || data.monthly_return_pct === null
+          ? '-'
+          : `${Number(data.monthly_return_pct).toFixed(2)}%`;
+      }
+
+      async function refreshRealtime() {
+        const response = await fetch(`/api/realtime/snapshot?symbol=${encodeURIComponent(chartBundle.symbol)}`);
+        const payload = await response.json();
+        const status = payload.status || {};
+        const data = payload.data || {};
+        document.getElementById('stream-status-text').textContent = status.connected ? `연결됨 · ${data.updated_at || status.last_message_at || ''}` : (status.last_error || '연결 대기 중');
+        document.getElementById('live-last-price').textContent = formatNumber(data.last_price);
+        document.getElementById('live-ask-price').textContent = formatNumber(data.ask_price);
+        document.getElementById('live-bid-price').textContent = formatNumber(data.bid_price);
+        document.getElementById('live-trade-time').textContent = data.trade_time || '-';
+        const alerts = payload.alerts || [];
+        const feed = document.getElementById('alert-feed');
+        if (!alerts.length) {
+          feed.textContent = '아직 발생한 알림이 없습니다.';
+        } else {
+          feed.innerHTML = alerts.slice().reverse().map((item) => `<div class="alert-item"><span>${item.time}</span><strong>${item.message}</strong></div>`).join('');
+        }
+      }
+
+      document.getElementById('sync-account-btn')?.addEventListener('click', refreshAccountSync);
+
+      renderChart(chartBundle);
+      refreshAccountSync();
+      refreshRealtime();
+      setInterval(refreshAccountSync, 30000);
+      setInterval(refreshRealtime, 3000);
+    </script>
+  </body>
+</html>
