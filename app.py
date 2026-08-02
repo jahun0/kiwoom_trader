@@ -191,7 +191,7 @@ def resolve_search_term(raw: Optional[str]) -> Tuple[str, str]:
 
 
 def ensure_db() -> None:
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS trades (
@@ -240,7 +240,7 @@ def ensure_db() -> None:
 
 
 def db_query(query: str, params: Tuple[Any, ...] = (), one: bool = False) -> Any:
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.execute(query, params)
         rows = cur.fetchall()
@@ -250,14 +250,14 @@ def db_query(query: str, params: Tuple[Any, ...] = (), one: bool = False) -> Any
 
 
 def db_execute(query: str, params: Tuple[Any, ...] = ()) -> int:
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         cur = conn.execute(query, params)
         conn.commit()
         return cur.lastrowid
 
 
 def db_execute_no_return(query: str, params: Tuple[Any, ...] = ()) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.execute(query, params)
         conn.commit()
 
@@ -513,6 +513,7 @@ class KiwoomApiClient:
         )
         self._token: Optional[str] = None
         self._token_expiry: Optional[datetime] = None
+        self._token_lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -544,27 +545,33 @@ class KiwoomApiClient:
         if self._token and self._token_expiry and utcnow() < self._token_expiry:
             return self._token
 
-        if not self.enabled:
-            raise RuntimeError("Kiwoom credentials are not configured.")
+        # Guard against concurrent refreshes: multiple request threads (and the
+        # realtime background thread) can all share this client instance.
+        with self._token_lock:
+            if self._token and self._token_expiry and utcnow() < self._token_expiry:
+                return self._token
 
-        response = self._post_json(
-            f"{self.base_url}/oauth2/token",
-            {
-                "grant_type": "client_credentials",
-                "appkey": self.settings.app_key,
-                "secretkey": self.settings.secret_key,
-            },
-        )
-        token = response.get("token")
-        expires_dt = response.get("expires_dt", "")
-        if not token:
-            raise RuntimeError(response.get("return_msg") or "Token request failed.")
-        expiry = utcnow() + timedelta(minutes=50)
-        if isinstance(expires_dt, str) and len(expires_dt) == 14 and expires_dt.isdigit():
-            expiry = datetime.strptime(expires_dt, "%Y%m%d%H%M%S").replace(tzinfo=KST).astimezone(timezone.utc)
-        self._token = token
-        self._token_expiry = expiry - timedelta(minutes=1)
-        return token
+            if not self.enabled:
+                raise RuntimeError("Kiwoom credentials are not configured.")
+
+            response = self._post_json(
+                f"{self.base_url}/oauth2/token",
+                {
+                    "grant_type": "client_credentials",
+                    "appkey": self.settings.app_key,
+                    "secretkey": self.settings.secret_key,
+                },
+            )
+            token = response.get("token")
+            expires_dt = response.get("expires_dt", "")
+            if not token:
+                raise RuntimeError(response.get("return_msg") or "Token request failed.")
+            expiry = utcnow() + timedelta(minutes=50)
+            if isinstance(expires_dt, str) and len(expires_dt) == 14 and expires_dt.isdigit():
+                expiry = datetime.strptime(expires_dt, "%Y%m%d%H%M%S").replace(tzinfo=KST).astimezone(timezone.utc)
+            self._token = token
+            self._token_expiry = expiry - timedelta(minutes=1)
+            return token
 
     def request(self, api_id: str, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         token = self.ensure_token()
@@ -1047,23 +1054,28 @@ def fetch_candles_for_timeframe(client: KiwoomApiClient, symbol: str, timeframe:
 
 
 def build_chart_bundle(symbol: str, timeframe: str, selected_trade: Optional[sqlite3.Row]) -> Dict[str, Any]:
-    client = KiwoomApiClient()
+    client = kiwoom_client
     market_mode = "live" if client.enabled else "sample"
     stock_name = ""
     warning = ""
     try:
         if client.enabled:
+            # fetch_candles_for_timeframe never raises: it falls back to sample
+            # data internally and reports the failure via `warning` instead.
             candles, warning = fetch_candles_for_timeframe(client, symbol, timeframe)
             if warning:
                 market_mode = "sample"
-            info = client.get_stock_info(symbol)
-            stock_name = extract_stock_name(info)
+            try:
+                info = client.get_stock_info(symbol)
+                stock_name = extract_stock_name(info)
+            except Exception:
+                # A stock-name lookup failure shouldn't discard chart data we
+                # already have (real or sample fallback).
+                pass
         else:
             candles, warning = fetch_candles_for_timeframe(client, symbol, timeframe)
             warning = "Kiwoom credentials are not configured. Showing sample market data."
     except Exception as exc:
-        if client.enabled:
-            raise
         tf = TIMEFRAME_OPTIONS[timeframe]
         if tf["kind"] == "minute":
             candles = generate_sample_intraday_candles(symbol, int(tf["minutes"]))
@@ -1254,7 +1266,7 @@ class KiwoomRealtimeService:
             return
 
         self._loop = asyncio.get_running_loop()
-        client = KiwoomApiClient()
+        client = kiwoom_client
         socket_url = "wss://api.kiwoom.com:10000/api/dostk/websocket"
 
         while True:
@@ -1313,7 +1325,9 @@ class KiwoomRealtimeService:
             merged["updated_at"] = iso_now_kst()
             self._latest[symbol] = merged
             self._status["last_message_at"] = merged["updated_at"]
-        self._check_trade_alerts(symbol, parsed)
+        # list_trades() hits sqlite; keep it off the asyncio event loop thread
+        # so a slow disk write can't stall processing of incoming ticks.
+        await asyncio.to_thread(self._check_trade_alerts, symbol, parsed)
 
     def _parse_realtime_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         trnm = str(message.get("trnm") or message.get("type") or "")
@@ -1372,6 +1386,7 @@ class KiwoomRealtimeService:
                 self.notifier.send(f"{symbol}:entry", f"[진입 근접] {name}({symbol}) 현재가 {price:,.0f} / 진입가 {entry:,.0f}", cooldown_seconds=600)
 
 
+kiwoom_client = KiwoomApiClient()
 hermes_notifier = HermesNotifier()
 realtime_service = KiwoomRealtimeService(hermes_notifier)
 
@@ -1381,18 +1396,29 @@ def build_order_payload(trade: sqlite3.Row, action: str) -> Tuple[str, Dict[str,
     exchange = str(trade["exchange"] or DEFAULT_EXCHANGE).strip().upper()
     symbol = str(trade["symbol"]).strip().upper()
 
+    if not symbol:
+        raise RuntimeError("Trade row is missing a stock symbol.")
+    if quantity <= 0:
+        raise RuntimeError("Order quantity must be greater than zero.")
+
     if action == "buy":
+        entry_price = parse_number(trade["entry_price"])
+        if entry_price <= 0:
+            raise RuntimeError("Entry price must be greater than zero to place a buy order.")
         return "kt10000", {
             "dmst_stex_tp": exchange,
             "stk_cd": symbol,
             "ord_qty": str(quantity),
-            "ord_uv": str(int(round(parse_number(trade["entry_price"])))),
+            "ord_uv": str(int(round(entry_price))),
             "trde_tp": str(trade["buy_order_type"] or "0"),
             "cond_uv": "",
         }
 
     if action == "stop":
-        stop_price = str(int(round(parse_number(trade["stop_loss_price"]))))
+        stop_loss_price = parse_number(trade["stop_loss_price"])
+        if stop_loss_price <= 0:
+            raise RuntimeError("Stop-loss price must be greater than zero to place a stop order.")
+        stop_price = str(int(round(stop_loss_price)))
         return "kt10001", {
             "dmst_stex_tp": exchange,
             "stk_cd": symbol,
@@ -1402,12 +1428,15 @@ def build_order_payload(trade: sqlite3.Row, action: str) -> Tuple[str, Dict[str,
             "cond_uv": stop_price,
         }
 
+    take_profit_price = parse_number(trade["take_profit_price"])
+    if take_profit_price <= 0:
+        raise RuntimeError("Take-profit price must be greater than zero to place a take-profit order.")
     leave_ratio = max(min(parse_number(trade["take_profit_leave_ratio"], 0.10), 0.95), 0.0)
     leave_qty = math.ceil(quantity * leave_ratio)
     sell_qty = quantity - leave_qty
     if sell_qty <= 0:
         raise RuntimeError("Take-profit order would leave nothing sellable. Increase quantity or lower the leave ratio.")
-    take_price = str(int(round(parse_number(trade["take_profit_price"]))))
+    take_price = str(int(round(take_profit_price)))
     return "kt10001", {
         "dmst_stex_tp": exchange,
         "stk_cd": symbol,
@@ -1505,7 +1534,7 @@ def api_search_stocks() -> Any:
 
 @app.get("/api/account/sync")
 def api_account_sync() -> Any:
-    client = KiwoomApiClient()
+    client = kiwoom_client
     if not client.enabled:
         return jsonify({"warning": "키움 자격증명이 없습니다."}), 400
     try:
@@ -1572,7 +1601,7 @@ def place_trade_order(trade_id: int, action: str) -> Any:
         flash("Unsupported order action.", "error")
         return redirect(url_for("index", symbol=trade["symbol"], timeframe=timeframe))
 
-    client = KiwoomApiClient()
+    client = kiwoom_client
     if not client.enabled:
         flash("Kiwoom credentials are missing. Configure KIWOOM_APP_KEY and KIWOOM_SECRET_KEY first.", "error")
         return redirect(url_for("index", symbol=trade["symbol"], timeframe=timeframe))
@@ -1596,4 +1625,7 @@ ensure_db()
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host="127.0.0.1", port=5000)
+    # threaded=True so a slow Kiwoom HTTP call (chart fetch, account sync, order
+    # placement) doesn't stall the periodic realtime/account polling requests
+    # the frontend fires every few seconds.
+    app.run(debug=True, host="127.0.0.1", port=5000, threaded=True)
